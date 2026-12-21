@@ -199,11 +199,15 @@ export type ChatItem =
       outcome?: string;
     }
   | { kind: "turnEnd"; id: string; durationMs: number; stopReason?: string }
-  | { kind: "notice"; id: string; text: string; tone: "info" | "error" };
+  | { kind: "notice"; id: string; text: string; tone: "info" | "error" }
+  /** An agent's own notice that needs no attention, such as Remote Control
+   *  connecting: one quiet line, which leaves a new chat on its welcome. */
+  | { kind: "notice"; id: string; text: string; tone: "info"; quiet: true; title: string };
 
 export interface ChatState {
   agent: AgentId;
-  /** "auth": the agent wants a sign-in before it will open a session. */
+  /** "auth": the agent wants a sign-in, before it opens a session or after
+   *  one expired, or `/login` asked for one. */
   status: "starting" | "auth" | "ready" | "working" | "exited";
   sessionId: string | null;
   title: string | null;
@@ -212,7 +216,12 @@ export interface ChatState {
   commands: { name: string; description?: string }[];
   plan: PlanEntry[];
   usage: { used: number; size: number; cost?: number } | null;
-  authMethods: { id: string; name: string; description?: string }[];
+  /** `terminal`: Lever runs the agent's own CLI login rather than asking
+   *  the agent to `authenticate`. */
+  authMethods: { id: string; name: string; description?: string; terminal?: boolean }[];
+  /** A terminal sign-in under way, and the link it printed, for when the
+   *  browser does not open on its own. */
+  signingIn: { method: string; url: string | null } | null;
   turnStartedAt: number | null;
   /** What this session's turns have cost in tokens, summed from each
    *  prompt's reported usage — the session totals the status bar shows. */
@@ -245,7 +254,9 @@ const NO_TOTALS: SessionTotals = { turns: 0, input: 0, output: 0, cacheRead: 0, 
 
 /** `steer` sends mid-turn straight to the agent, to redirect the turn it is
  *  in, instead of queueing behind it. */
-type PromptOpts = { images?: ImageAttachment[]; files?: string[]; paths?: string[]; steer?: boolean };
+/** `resend`: the prompt is already in the transcript; it failed for want of
+ *  a sign-in and goes again now. */
+type PromptOpts = { images?: ImageAttachment[]; files?: string[]; paths?: string[]; steer?: boolean; resend?: boolean };
 
 type Pending = { resolve: (v: any) => void; reject: (e: Error & { code?: number }) => void };
 
@@ -260,6 +271,8 @@ export class Chat {
   /** Sent mid-turn. A prompt the agent gets while it is working steers the
    *  turn it is in, so these wait for that turn to end instead. */
   private queue: { id: string; text: string; opts: PromptOpts }[] = [];
+  /** The prompt an expired sign-in refused, sent again once signed in. */
+  private refused: { text: string; opts: PromptOpts } | null = null;
   private unlisten: (() => void)[] = [];
   private itemSeq = 0;
   private chatId = "";
@@ -288,6 +301,7 @@ export class Chat {
       plan: [],
       usage: null,
       authMethods: [],
+      signingIn: null,
       turnStartedAt: null,
       totals: NO_TOTALS,
       loading: false,
@@ -587,7 +601,7 @@ export class Chat {
         this.set({ plan: u.entries ?? [] });
         return;
       case "available_commands_update":
-        this.set({ commands: u.availableCommands ?? [] });
+        this.set({ commands: this.withLogin(u.availableCommands ?? []) });
         return;
       case "config_option_update":
         if (u.configOptions) this.set({ configOptions: u.configOptions });
@@ -605,6 +619,13 @@ export class Chat {
       case "usage_update":
         this.set({ usage: { used: u.used, size: u.size, cost: u.cost?.amount ?? this.state.usage?.cost } });
         return;
+      case "notice": {
+        const title = String(u.title ?? "");
+        const text = String(u.description ?? "");
+        if (u.severity === "info") this.push({ kind: "notice", id: this.newItemId(), text, tone: "info", quiet: true, title });
+        else this.notice(text ? `${title}: ${text}` : title, "error");
+        return;
+      }
     }
   }
 
@@ -631,7 +652,16 @@ export class Chat {
         // `subagents`: a subagent's activity comes as its own session, which
         // is also what lets a loaded conversation bring that activity back —
         // without it only the main thread is replayed.
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, subagents: {} },
+        // `terminal-auth`: Lever can run the agent's CLI login, which is
+        // what makes Claude's adapter list its sign-in methods at all.
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+          subagents: {},
+          // Without it the agent's notices arrive as reply text.
+          session: { notices: {} },
+          _meta: { "terminal-auth": true },
+        },
       });
       if (!live()) return;
       const caps = init?.agentCapabilities ?? {};
@@ -640,8 +670,14 @@ export class Chat {
         canList: !!caps.sessionCapabilities?.list,
         canFork: !!caps.sessionCapabilities?.fork && this.state.agent === "claude",
         canSteer: !!init?._meta?.steering?.supported,
-        authMethods: init?.authMethods ?? [],
+        authMethods: (init?.authMethods ?? []).map((m: any) => ({
+          id: m.id,
+          name: m.name,
+          description: m.description,
+          terminal: m.type === "terminal" || !!m._meta?.["terminal-auth"],
+        })),
       });
+      this.set({ commands: this.withLogin(this.state.commands) });
       await this.openSession(this.resumeId);
       this.resumeId = undefined;
     } catch (e) {
@@ -734,14 +770,85 @@ export class Chat {
   }
 
   async authenticate(methodId: string) {
+    const method = this.state.authMethods.find((m) => m.id === methodId);
+    if (method?.terminal) return this.signInWithCli(methodId);
     try {
       this.set({ status: "starting" });
       await this.request("authenticate", { methodId });
-      await this.openSession();
+      await this.signedIn();
     } catch (e) {
       this.set({ status: "auth" });
       this.notice(`Sign-in failed: ${(e as Error).message}`, "error");
     }
+  }
+
+  /** `/login` is offered only where Lever can run the sign-in. */
+  private withLogin(commands: ChatState["commands"]): ChatState["commands"] {
+    if (!this.state.authMethods.some((m) => m.terminal) || commands.some((c) => c.name === "login")) return commands;
+    return [...commands, { name: "login", description: "Sign in, or switch accounts" }];
+  }
+
+  /** Show the sign-in card, as `/login` does. Leaving it without signing in
+   *  goes back to the conversation. */
+  askSignIn() {
+    if (!this.state.authMethods.length) {
+      this.notice(`${AGENTS[this.state.agent].name} offers no sign-in here. Run \`claude /login\` in a terminal.`, "error");
+      return;
+    }
+    this.set({ status: "auth" });
+  }
+
+  /** Back out of a sign-in card the user asked for; a chat with no session
+   *  has nothing to go back to. */
+  dismissSignIn() {
+    if (this.state.signingIn) this.cancelSignIn();
+    if (this.state.sessionId) this.set({ status: "ready" });
+  }
+
+  private async signInWithCli(methodId: string) {
+    const chatId = this.chatId;
+    if (!chatId) return;
+    const gen = this.generation;
+    const live = () => !this.disposed && gen === this.generation;
+    this.set({ signingIn: { method: methodId, url: null } });
+    const stop = await tauriListen<{ line: string }>(`acp-login-${chatId}`, (p) => {
+      const url = p.line.match(/https:\/\/\S+/)?.[0];
+      if (url && live() && this.state.signingIn && !this.state.signingIn.url) {
+        this.set({ signingIn: { ...this.state.signingIn, url } });
+      }
+    });
+    try {
+      await api.acpLogin(chatId, this.cwd, this.state.agent, methodId);
+      if (!live()) return;
+      this.set({ signingIn: null });
+      await this.signedIn();
+    } catch (e) {
+      if (!live()) return;
+      this.set({ signingIn: null });
+      const why = String((e as Error)?.message ?? e);
+      if (why !== "Cancelled") this.notice(`Sign-in failed: ${why}`, "error");
+    } finally {
+      stop();
+    }
+  }
+
+  cancelSignIn() {
+    if (this.chatId) api.acpLoginCancel(this.chatId).catch(() => {});
+  }
+
+  /** Signed in: open the session the sign-in held up, or carry on the one
+   *  that expired, sending again what it refused. */
+  private async signedIn() {
+    if (!this.state.sessionId) {
+      this.set({ status: "starting" });
+      await this.openSession();
+      return;
+    }
+    this.set({ status: "ready" });
+    this.notice(`Signed in to ${AGENTS[this.state.agent].name}.`, "info");
+    const refused = this.refused;
+    this.refused = null;
+    if (refused) await this.prompt(refused.text, { ...refused.opts, resend: true });
   }
 
   // --- sessions -----------------------------------------------------------
@@ -807,22 +914,28 @@ export class Chat {
     const images = opts.images ?? [];
     const paths = opts.paths ?? [];
     if (!sessionId || (!text.trim() && images.length === 0 && paths.length === 0)) return;
+    if (text.trim() === "/login" && !images.length && !paths.length && this.state.authMethods.some((m) => m.terminal)) {
+      this.askSignIn();
+      return;
+    }
     const busy = this.state.status === "working";
     if (busy && !opts.steer) {
       this.queue.push({ id: this.newItemId(), text, opts });
       this.syncQueued();
       return;
     }
-    if (text.trim()) this.sent.push(text);
-    // Until the agent names the conversation, it is called what it was asked.
-    if (!this.state.title && text.trim()) this.set({ title: text.trim().split("\n")[0].slice(0, 60) });
-    this.push({
-      kind: "user",
-      id: this.newItemId(),
-      text,
-      images: images.length ? images : undefined,
-      attached: paths.length ? paths : undefined,
-    });
+    if (!opts.resend) {
+      if (text.trim()) this.sent.push(text);
+      // Until the agent names the conversation, it is called what it was asked.
+      if (!this.state.title && text.trim()) this.set({ title: text.trim().split("\n")[0].slice(0, 60) });
+      this.push({
+        kind: "user",
+        id: this.newItemId(),
+        text,
+        images: images.length ? images : undefined,
+        attached: paths.length ? paths : undefined,
+      });
+    }
 
     if (busy && this.state.canSteer) {
       // Into the running turn, which answers it before it ends. Should that
@@ -866,7 +979,15 @@ export class Chat {
         });
       }
     } catch (e) {
-      if (!this.disposed && this.state.status !== "exited") this.notice((e as Error).message, "error");
+      const err = e as Error & { code?: number };
+      if (err.code === -32000 && this.state.authMethods.length && !this.disposed) {
+        // The sign-in expired or was revoked: ask for it, and keep the prompt.
+        this.refused = { text, opts };
+        this.notice(`${AGENTS[this.state.agent].name} needs you to sign in again.`, "error");
+        this.set({ status: "auth", turnStartedAt: null });
+        return;
+      }
+      if (!this.disposed && this.state.status !== "exited") this.notice(err.message, "error");
       stopReason = "error";
     } finally {
       this.promptsInFlight = Math.max(0, this.promptsInFlight - 1);

@@ -1,3 +1,4 @@
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { renderTokens } from "./tokens";
 import { createContext, memo, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { artifactOf, editedFiles, lineCounts, lineDiff, shortPath, shortenPaths, type ChatItem, type ToolContent, type ToolItem } from "../../lib/acpChat";
@@ -13,6 +14,7 @@ import {
   IconEditLine,
   IconFile,
   IconGlobe,
+  IconLink,
   IconMove,
   IconSearch,
   IconSparkle,
@@ -252,11 +254,40 @@ const ItemView = memo(function ItemView({
         </div>
       );
     case "notice":
+      if ("quiet" in item) return <QuietNotice title={item.title} text={item.text} />;
       return <div className={item.tone === "error" ? styles.noticeError : styles.notice}>{item.text}</div>;
     default:
       return null;
   }
 });
+
+/** An agent notice as a chip: its title, opening its link when it has one,
+ *  with the whole text on hover. */
+export function QuietNotice({ title, text }: { title: string; text: string }) {
+  const url = text.match(/https?:\/\/\S+/)?.[0];
+  if (!url) {
+    return (
+      <span className={styles.noticeChip} title={text || undefined}>
+        {title}
+      </span>
+    );
+  }
+  return (
+    <a
+      className={`${styles.noticeChip} ${styles.noticeChipLink}`}
+      href={url}
+      title={text}
+      onClick={(e) => {
+        e.preventDefault();
+        openUrl(url).catch(() => {});
+      }}
+    >
+      <span className={styles.noticeChipDot} />
+      {title}
+      <IconLink size={10} className={styles.noticeChipIcon} />
+    </a>
+  );
+}
 
 /** @path mentions in a sent message, set apart the way they were typed. */
 function LiveStatus({ startedAt, quiet }: { startedAt: number | null; quiet: boolean }) {

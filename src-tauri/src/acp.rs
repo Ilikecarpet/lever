@@ -19,11 +19,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tauri::Emitter;
 
 /// The agents a chat can talk to, by the id the UI uses, and the ACP adapter
-/// package each runs through. Pinned so an update to an adapter cannot change
-/// the protocol under a released Lever; npx fetches and caches each on first use.
+/// package each runs through. Tracks `latest` so new models reach the picker
+/// without a Lever release; npx checks the registry on each start and reuses
+/// its cache when the version has not moved.
 const AGENTS: &[(&str, &str)] = &[
-    ("claude", "@agentclientprotocol/claude-agent-acp@0.90.0"),
-    ("codex", "@agentclientprotocol/codex-acp@2.2.2"),
+    ("claude", "@agentclientprotocol/claude-agent-acp@latest"),
+    ("codex", "@agentclientprotocol/codex-acp@latest"),
 ];
 
 /// Most files a mention list is built from; past this a repo is vendoring
@@ -66,25 +67,21 @@ struct AcpExit {
     stderr: String,
 }
 
-/// Start an agent for the chat `chat_id`. The window subscribes to
-/// `acp-msg-{chat_id}` and `acp-exit-{chat_id}` before calling this, so it
-/// cannot miss the agent's first lines.
-#[tauri::command(async)]
-pub fn acp_start(chat_id: String, cwd: String, agent: String, window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<(), String> {
-    if sessions().lock().unwrap().contains_key(&chat_id) {
-        return Err(format!("Chat {} is already running", chat_id));
-    }
+/// The adapter for `agent`, ready to run in `cwd` with piped stdio in its own
+/// process group, and the package it names.
+fn adapter_command(agent: &str, cwd: &str) -> Result<(Command, &'static str), String> {
     let adapter = AGENTS
         .iter()
         .find(|(id, _)| *id == agent)
         .map(|(_, pkg)| *pkg)
         .ok_or_else(|| format!("Unknown agent {}", agent))?;
 
+    let shell_path = crate::get_shell_path();
     let mut cmd = Command::new("npx");
     cmd.args(["-y", adapter])
-        .current_dir(&cwd)
+        .current_dir(cwd)
         // Lever started from the Dock has launchd's PATH, which has no Node.
-        .env("PATH", crate::get_shell_path())
+        .env("PATH", &shell_path)
         // Set when Lever itself was launched from inside a Claude Code session;
         // the agent would take it to mean it is nested in one.
         .env_remove("CLAUDECODE")
@@ -93,6 +90,28 @@ pub fn acp_start(chat_id: String, cwd: String, agent: String, window: tauri::Web
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    // The adapter bundles a Claude Code that trails the user's own, so the
+    // picker would miss models their `claude` already offers. Run theirs.
+    if agent == "claude" {
+        let installed = std::env::split_paths(&shell_path)
+            .map(|dir| dir.join("claude"))
+            .find(|p| p.is_file());
+        if let Some(claude) = installed {
+            cmd.env("CLAUDE_CODE_EXECUTABLE", claude);
+        }
+    }
+    Ok((cmd, adapter))
+}
+
+/// Start an agent for the chat `chat_id`. The window subscribes to
+/// `acp-msg-{chat_id}` and `acp-exit-{chat_id}` before calling this, so it
+/// cannot miss the agent's first lines.
+#[tauri::command(async)]
+pub fn acp_start(chat_id: String, cwd: String, agent: String, window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<(), String> {
+    if sessions().lock().unwrap().contains_key(&chat_id) {
+        return Err(format!("Chat {} is already running", chat_id));
+    }
+    let (mut cmd, adapter) = adapter_command(&agent, &cwd)?;
     let mut child = cmd.spawn().map_err(|e| format!("Failed to start the agent (npx {}): {}", adapter, e))?;
     let pid = child.id();
     let stdin = child.stdin.take().ok_or("Agent has no stdin")?;
@@ -146,6 +165,92 @@ pub fn acp_send(chat_id: String, line: String) -> Result<(), String> {
 #[tauri::command]
 pub fn acp_stop(chat_id: String) {
     sessions().lock().unwrap().remove(&chat_id);
+}
+
+/// Sign-ins under way, by chat: the process group of each, for cancelling.
+fn logins() -> &'static Mutex<HashMap<String, u32>> {
+    static LOGINS: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+    LOGINS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Sign the chat's agent in with one of the terminal methods it advertised,
+/// through the adapter's `--cli`, so it is the same `claude` the chat runs.
+/// The CLI opens the browser and waits for the callback; each line it prints
+/// goes to `acp-login-{chat_id}`, so the chat can offer its link should the
+/// browser not open. Returns once the CLI exits.
+#[tauri::command(async)]
+pub fn acp_login(chat_id: String, cwd: String, agent: String, method: String, window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<(), String> {
+    let flag = match (agent.as_str(), method.as_str()) {
+        // `claude-login` is the TUI's `/login`, offered over SSH; Lever is
+        // local, so the browser login stands in for it.
+        ("claude", "claude-ai-login" | "claude-login") => "--claudeai",
+        ("claude", "console-login") => "--console",
+        _ => return Err(format!("{} has no sign-in {}", agent, method)),
+    };
+    let (mut cmd, _) = adapter_command(&agent, &cwd)?;
+    cmd.args(["--cli", "auth", "login", flag]);
+    let mut child = cmd.spawn().map_err(|e| format!("Failed to start sign-in: {}", e))?;
+    // Held open, never written: a CLI reading for a pasted code waits rather
+    // than taking end-of-file for an answer.
+    let _stdin = child.stdin.take();
+    let stdout = child.stdout.take().ok_or("Sign-in has no stdout")?;
+    let stderr = child.stderr.take().ok_or("Sign-in has no stderr")?;
+    let pid = child.id();
+    if let Some(old) = logins().lock().unwrap().insert(chat_id.clone(), pid) {
+        unsafe {
+            libc::kill(-(old as i32), libc::SIGTERM);
+        }
+    }
+    crate::debug_action("chat", &format!("sign in {} with {} ({})", agent, method, chat_id));
+
+    let tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let event = format!("acp-login-{}", chat_id);
+    let label = window.label().to_string();
+    let forward = |out: Box<dyn std::io::Read + Send>| {
+        let (tail, app, event, label) = (tail.clone(), app.clone(), event.clone(), label.clone());
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let mut t = tail.lock().unwrap();
+                if t.len() == STDERR_TAIL_LINES {
+                    t.pop_front();
+                }
+                t.push_back(line.clone());
+                let _ = app.emit_to(label.as_str(), &event, AcpLine { line });
+            }
+        })
+    };
+    let readers = [forward(Box::new(stdout)), forward(Box::new(stderr))];
+    let status = child.wait().map_err(|e| e.to_string())?;
+    for r in readers {
+        let _ = r.join();
+    }
+    // Gone, or taken by a newer sign-in: either way this one was stopped.
+    let cancelled = {
+        let mut logins = logins().lock().unwrap();
+        let ours = logins.get(&chat_id) == Some(&pid);
+        if ours {
+            logins.remove(&chat_id);
+        }
+        !ours
+    };
+    if status.success() {
+        return Ok(());
+    }
+    if cancelled {
+        return Err("Cancelled".into());
+    }
+    let out = tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
+    Err(if out.trim().is_empty() { format!("Sign-in exited ({})", status) } else { out })
+}
+
+/// Stop the chat's sign-in, if one is running.
+#[tauri::command]
+pub fn acp_login_cancel(chat_id: String) {
+    if let Some(pid) = logins().lock().unwrap().remove(&chat_id) {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGTERM);
+        }
+    }
 }
 
 /// Whether `pid` is a chat's agent or runs beneath one: how Lever's MCP

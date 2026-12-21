@@ -1,3 +1,4 @@
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AGENTS,
@@ -16,7 +17,7 @@ import { useWorktreeStore } from "../../stores/worktreeStore";
 import { useSettingsStore, FONT_SIZE_DEFAULT } from "../../stores/settingsStore";
 import { IconUndo, IconPanelNarrow, IconPanelWiden, IconArrowDown, IconBranch, IconChat, IconChevronRight, IconClock, IconDiff, IconRetry, IconSearch } from "../Icons";
 import { Composer, type ComposerHandle } from "./Composer";
-import { Transcript, Diff, DiffStat, CwdContext, Collapse, formatDuration } from "./Transcript";
+import { Transcript, Diff, DiffStat, CwdContext, Collapse, QuietNotice, formatDuration } from "./Transcript";
 import { CodeBlock } from "./Markdown";
 import { AgentLogo } from "./AgentLogo";
 import styles from "./Chat.module.css";
@@ -166,7 +167,9 @@ export default function ChatView({
     const text = await chat.rewind(id, { code });
     if (text != null) composer.current?.setDraft(text);
   };
-  const empty = state.items.length === 0 && !state.loading;
+  // Quiet notices, such as Remote Control connecting, come before anything
+  // is asked; the welcome shows them itself.
+  const empty = !state.loading && state.items.every((i) => i.kind === "notice" && "quiet" in i);
   const working = state.status === "working";
 
   const scrollToBottom = () => {
@@ -265,14 +268,18 @@ export default function ChatView({
                       }}
                     />
                   )}
-                  <Composer
-                    ref={composer}
-                    chat={chat}
-                    state={state}
-                    cwd={cwd}
-                    active={isActive}
-                    onDoubleEscape={canRewind ? () => setRewind({ step: "pick" }) : undefined}
-                  />
+                  {state.status === "auth" ? (
+                    <AuthCard chat={chat} state={state} />
+                  ) : (
+                    <Composer
+                      ref={composer}
+                      chat={chat}
+                      state={state}
+                      cwd={cwd}
+                      active={isActive}
+                      onDoubleEscape={canRewind ? () => setRewind({ step: "pick" }) : undefined}
+                    />
+                  )}
                   <div className={styles.footnote}>
                     {AGENTS[state.agent].name} can make mistakes and acts on this checkout. Review its changes before you commit.
                   </div>
@@ -516,6 +523,11 @@ function Welcome({
               placeholder={state.status === "starting" ? `Starting ${agentName}…` : `Ask ${agentName} to build, fix or explain…`}
             />
             </div>
+            {/* Held open from the first frame: a note arrives a moment after the
+                session opens, and growing then would shift the centred welcome. */}
+            <div className={styles.welcomeNotes}>
+              {state.items.map((i) => i.kind === "notice" && "quiet" in i && <QuietNotice key={i.id} title={i.title} text={i.text} />)}
+            </div>
             <div className={styles.chips}>
               {SUGGESTIONS.map((s, i) => (
                 <button
@@ -621,16 +633,56 @@ function NoticeTail({ items }: { items: ChatItem[] }) {
 }
 
 function AuthCard({ chat, state }: { chat: Chat; state: ChatState }) {
+  const name = AGENTS[state.agent].name;
+  const signing = state.signingIn;
+  if (signing) {
+    return (
+      <div className={styles.authCard}>
+        <div className={styles.authTitle}>Finish signing in in your browser</div>
+        <div className={styles.authHint}>
+          {signing.url ? (
+            <>
+              No browser window?{" "}
+              <a
+                href={signing.url}
+                onClick={(e) => {
+                  e.preventDefault();
+                  openUrl(signing.url!).catch(() => {});
+                }}
+              >
+                Open the sign-in page
+              </a>
+            </>
+          ) : (
+            "Opening the sign-in page…"
+          )}
+        </div>
+        <div className={styles.authMethods}>
+          <button className={styles.authBtn} onClick={() => chat.cancelSignIn()}>
+            Cancel
+          </button>
+        </div>
+      </div>
+    );
+  }
   return (
     <div className={styles.authCard}>
-      <div className={styles.authTitle}>Sign in to {AGENTS[state.agent].name}</div>
-      <div className={styles.authHint}>{AGENTS[state.agent].name} needs an account before it can start. A browser window may open.</div>
+      <div className={styles.authTitle}>Sign in to {name}</div>
+      <div className={styles.authHint}>
+        {state.sessionId ? `Signing in again keeps this conversation.` : `${name} needs an account before it can start.`} A browser
+        window will open.
+      </div>
       <div className={styles.authMethods}>
         {state.authMethods.map((m) => (
           <button key={m.id} className={styles.authBtn} onClick={() => chat.authenticate(m.id)} title={m.description}>
             {m.name}
           </button>
         ))}
+        {state.sessionId && (
+          <button className={`${styles.authBtn} ${styles.authBtnQuiet}`} onClick={() => chat.dismissSignIn()}>
+            Not now
+          </button>
+        )}
       </div>
     </div>
   );
