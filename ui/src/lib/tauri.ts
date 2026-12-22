@@ -162,6 +162,15 @@ export function acpStart(chatId: string, cwd: string, agent: string): Promise<vo
   return invoke<void>("acp_start", { chatId, cwd, agent });
 }
 
+/** Run one of the agent's terminal sign-ins; settles when the CLI exits. */
+export function acpLogin(chatId: string, cwd: string, agent: string, method: string): Promise<void> {
+  return invoke<void>("acp_login", { chatId, cwd, agent, method });
+}
+
+export function acpLoginCancel(chatId: string): Promise<void> {
+  return invoke<void>("acp_login_cancel", { chatId });
+}
+
 export function acpSessionBranches(cwd: string, sessionIds: string[]): Promise<Record<string, string>> {
   return invoke<Record<string, string>>("acp_session_branches", { cwd, sessionIds });
 }

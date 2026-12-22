@@ -3058,6 +3058,8 @@ fn main() {
             acp::acp_start,
             acp::acp_send,
             acp::acp_stop,
+            acp::acp_login,
+            acp::acp_login_cancel,
             acp::acp_list_files,
             acp::acp_session_branches,
             acp::acp_read_image,
